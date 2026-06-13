@@ -1,0 +1,80 @@
+{
+  "id": "4235c462-b0f9-4abd-a0ad-229a821008bc",
+  "title": "Chris vs Instructor - Demo Roll",
+  "video_url": "https://clann-jujitsu-videos.s3.eu-west-1.amazonaws.com/videos/739c11a3-53d4-46d2-a329-3612486a451b/4235c462-b0f9-4abd-a0ad-229a821008bc/chris-vs-instructor.mp4",
+  "created_at": "2025-10-14T07:49:35.995Z",
+  "ai_analysis": {
+    "events": [
+      {
+        "type": "position",
+        "title": "Guard Engagement",
+        "timestamp": 8,
+        "submission": false,
+        "description": "white_gi_purple_belt_older starts in seated guard as dark_gi_white_belt_younger approaches.",
+        "perspectives": {
+          "dark_gi_white_belt_younger": {
+            "score": 65,
+            "quality": "inaccuracy",
+            "analysis": "Approaching the seated guard with decent posture but needs to be cautious about grip fighting and not overextending to avoid being pulled off balance."
+          },
+          "white_gi_purple_belt_older": {
+            "score": 78,
+            "quality": "good",
+            "analysis": "Proactively establishes a safe seated guard position to manage distance and control the initial engagement. This is a standard, strong starting position."
+          }
+        }
+      },
+      {
+        "type": "position",
+        "title": "Guard Pass Attempt",
+        "timestamp": 11,
+        "submission": false,
+        "description": "dark_gi_white_belt_younger attempts to pass the seated guard.",
+        "perspectives": {
+          "dark_gi_white_belt_younger": {
+            "score": 60,
+            "quality": "inaccuracy",
+            "analysis": "Initiates a pass attempt but allows his posture to be broken by the opponent's grips, making the pass difficult and exposing himself to sweeps."
+          },
+          "white_gi_purple_belt_older": {
+            "score": 80,
+            "quality": "good",
+            "analysis": "Effectively establishes grips on the ankle and sleeve, controlling the opponent's posture and preventing an easy pass while setting up off-balancing attacks."
+          }
+        }
+      },
+      {
+        "type": "submission",
+        "title": "Leg Lock Submission",
+        "timestamp": 200,
+        "submission": true,
+        "description": "white_gi_purple_belt_older secures a leg lock from the entanglement, forcing the tap.",
+        "perspectives": {
+          "dark_gi_white_belt_younger": {
+            "score": 10,
+            "quality": "blunder",
+            "analysis": "Failed to defend the leg lock attempt, either by not recognizing the danger in time or not knowing the correct escape. Tapped at 0:50."
+          },
+          "white_gi_purple_belt_older": {
+            "score": 98,
+            "quality": "excellent",
+            "analysis": "Perfectly capitalizes on the isolated leg, applying a controlled and effective leg lock to secure the submission."
+          }
+        }
+      }
+    ],
+    "match_summary": {
+      "key_moment": {
+        "timestamp": 200,
+        "description": "The first clean submission, a leg lock by the purple belt, clearly established the technical gap between the two fighters."
+      },
+      "overall_scores": {
+        "dark_gi_white_belt_younger": 51,
+        "white_gi_purple_belt_older": 83
+      },
+      "dominant_fighter": "white_gi_purple_belt_older"
+    }
+  }
+}
+
+

@@ -1,0 +1,2324 @@
+'use client';
+
+import { useState, useEffect, useRef } from 'react';
+import { useRouter, useParams } from 'next/navigation';
+import { videos } from '@/lib/api-client';
+import Link from 'next/link';
+import PositionTimeline from '@/components/PositionTimeline';
+
+// Demo video ID (chris-vs-instructor)
+const DEMO_VIDEO_ID = '73f5da50-333f-4f0b-ab07-6f1b5e7c77a9';
+
+interface Drill {
+  id: string;
+  title: string;
+  youtube_url: string;
+  youtube_id: string;
+  description?: string;
+}
+
+interface Perspective {
+  quality: 'excellent' | 'good' | 'inaccuracy' | 'mistake' | 'blunder';
+  score?: number; // AI-provided score 0-100 (if available)
+  points: number; // NEW: Match points earned (0, 2, 3, 10)
+  analysis: string;
+  betterMove?: string;
+  whyBad?: string;
+  consequence?: string;
+  drills?: Drill[];
+}
+
+interface Event {
+  timestamp: number;
+  title: string;
+  description: string;
+  type: string;
+  submission: boolean;
+  flair?: boolean; // NEW: Highlight-worthy moment
+  perspectives: {
+    [key: string]: Perspective; // e.g., "dark_gi_kneeling", "white_gi_standing"
+  };
+  // Legacy fields for backwards compatibility
+  quality?: 'excellent' | 'good' | 'inaccuracy' | 'mistake' | 'blunder';
+  fighter?: 'fighter1' | 'fighter2';
+  betterMove?: string;
+  whyBad?: string;
+  consequence?: string;
+  drills?: Drill[];
+}
+
+interface FighterStats {
+  submissions: number;  // ONLY actual taps/resets (10 pts each)
+  positions: number;
+  escapes: number;
+  sweeps: number;
+  takedowns: number;
+  blunders: number;
+  mistakes: number;
+  flair_moments: number;
+  total_points: number;
+}
+
+interface MatchSummary {
+  final_scores: { [key: string]: number };
+  point_differential: number;
+  dominant_fighter: string | null;
+  key_moment?: {
+    timestamp: number;
+    title: string;
+    fighter: string;
+    points: number;
+  };
+}
+
+interface KeyMoment {
+  event_index: number;
+  timestamp: number;
+  type: string;
+  title: string;
+  why_key: string;
+  importance: number;
+  context_before: string;
+  context_after: string;
+  perspectives: {
+    [key: string]: Perspective;
+  };
+}
+
+interface Video {
+  id: string;
+  title: string;
+  video_url: string;
+  status: string;
+  ai_analysis: Event[] | { events: Event[]; fighter_stats?: { [key: string]: FighterStats }; match_summary?: MatchSummary; key_moments?: KeyMoment[] }; // Support both old and new formats
+  created_at: string;
+  share_code?: string;
+  user_fighter_id?: string | null;
+}
+
+// Helper function to extract key moments
+function getKeyMoments(video: Video | null): KeyMoment[] {
+  if (!video?.ai_analysis) return [];
+  
+  // Only new format has key_moments
+  if (typeof video.ai_analysis === 'object' && !Array.isArray(video.ai_analysis)) {
+    return (video.ai_analysis as { key_moments?: KeyMoment[] }).key_moments || [];
+  }
+  
+  return [];
+}
+
+// Helper function to extract events from all formats
+function getEvents(video: Video | null): Event[] {
+  if (!video?.ai_analysis) {
+    console.log('❌ No ai_analysis found');
+    return [];
+  }
+  
+  // New format: {events: [...], match_summary: {...}}
+  if (typeof video.ai_analysis === 'object' && !Array.isArray(video.ai_analysis)) {
+    const events = (video.ai_analysis as { events: Event[] }).events || [];
+    console.log('✅ Extracted events (new format):', events.length, 'events');
+    return events;
+  }
+  
+  // Check if it's the OLD nested clip format: [{clip_id: ..., events: [...]}, ...]
+  if (Array.isArray(video.ai_analysis) && 
+      video.ai_analysis.length > 0 && 
+      (video.ai_analysis[0] as any).clip_id && 
+      (video.ai_analysis[0] as any).events) {
+    // Old format: array of clips with events - flatten it
+    const allEvents: Event[] = [];
+    video.ai_analysis.forEach((clip: any) => {
+      if (clip.events) {
+        allEvents.push(...clip.events);
+      }
+    });
+    return allEvents;
+  }
+  
+  // Legacy format: direct array
+  return video.ai_analysis as Event[];
+}
+
+// Helper function to get fighter stats
+function getFighterStats(video: Video | null): { [key: string]: FighterStats } | null {
+  if (!video?.ai_analysis) return null;
+  if (typeof video.ai_analysis === 'object' && !Array.isArray(video.ai_analysis)) {
+    return (video.ai_analysis as any).fighter_stats || null;
+  }
+  return null;
+}
+
+// Helper function to get match summary
+function getMatchSummary(video: Video | null): MatchSummary | null {
+  if (!video?.ai_analysis) return null;
+  if (typeof video.ai_analysis === 'object' && !Array.isArray(video.ai_analysis)) {
+    return (video.ai_analysis as any).match_summary || null;
+  }
+  return null;
+}
+
+// Calculate running match scores at current timestamp
+function calculateMatchScores(events: Event[], currentTime: number, fighterId1: string, fighterId2: string): { fighter1: number; fighter2: number } {
+  let fighter1Total = 0;
+  let fighter2Total = 0;
+  
+  events.forEach(event => {
+    if (event.timestamp <= currentTime && event.perspectives) {
+      const perspective1 = event.perspectives[fighterId1];
+      const perspective2 = event.perspectives[fighterId2];
+      
+      if (perspective1) fighter1Total += perspective1.points || 0;
+      if (perspective2) fighter2Total += perspective2.points || 0;
+    }
+  });
+  
+  return { fighter1: fighter1Total, fighter2: fighter2Total };
+}
+
+export default function VideoPage() {
+  const params = useParams();
+  const videoId = params.id as string;
+  
+  // Check if we're in embed mode (removes outer frame for login page iframe)
+  const [isEmbed, setIsEmbed] = useState(false);
+  const [isShared, setIsShared] = useState(false);
+  const [shareCode, setShareCode] = useState<string | null>(null);
+
+  const [video, setVideo] = useState<Video | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState('');
+  const [currentTime, setCurrentTime] = useState(0);
+  const [duration, setDuration] = useState(0);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [selectedEvent, setSelectedEvent] = useState<number | null>(null);
+  const [elapsedTime, setElapsedTime] = useState(0);
+  const [dots, setDots] = useState('');
+  const [selectedFighter, setSelectedFighter] = useState<string | null>(null);
+  const [expandedDrill, setExpandedDrill] = useState<string | null>(null);
+  const [shareCopied, setShareCopied] = useState(false);
+  const [showScoringSystem, setShowScoringSystem] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [rotation, setRotation] = useState(0); // 0, 90, 180, 270
+  const [currentMomentIndex, setCurrentMomentIndex] = useState(0); // For key moment carousel
+  const videoRef = useRef<HTMLVideoElement>(null);
+
+  // Check for embed, shared, and share code parameters on mount, then load video
+  useEffect(() => {
+    const urlParams = new URLSearchParams(window.location.search);
+    const embed = urlParams.get('embed') === 'true';
+    const shared = urlParams.get('shared') === 'true';
+    const code = urlParams.get('code');
+    
+    setIsEmbed(embed);
+    setIsShared(shared);
+    setShareCode(code);
+    
+    // Load video with share code if provided
+    loadVideo(code);
+  }, [videoId]);
+
+  // Auto-refresh when processing (every 5 seconds)
+  useEffect(() => {
+    if (video?.status === 'processing') {
+      const pollInterval = setInterval(() => {
+        loadVideo(shareCode);
+      }, 5000);
+      return () => clearInterval(pollInterval);
+    }
+  }, [video?.status, shareCode]);
+
+  // Elapsed time counter for processing
+  useEffect(() => {
+    if (video?.status === 'processing') {
+      const startTime = Date.now();
+      const timer = setInterval(() => {
+        setElapsedTime(Math.floor((Date.now() - startTime) / 1000));
+      }, 1000);
+      return () => clearInterval(timer);
+    }
+  }, [video?.status]);
+
+  // Animated dots
+  useEffect(() => {
+    if (video?.status === 'processing') {
+      const dotsInterval = setInterval(() => {
+        setDots(prev => prev.length >= 3 ? '' : prev + '.');
+      }, 500);
+      return () => clearInterval(dotsInterval);
+    }
+  }, [video?.status]);
+
+  const loadVideo = async (code?: string | null) => {
+    try {
+      // Check if this is the demo video
+      const isDemo = videoId === DEMO_VIDEO_ID;
+      
+      if (isDemo) {
+        // Use public demo endpoint (no auth required)
+        const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/videos/demo`);
+        if (!response.ok) {
+          throw new Error('Failed to load demo video');
+        }
+        const data = await response.json();
+        setVideo(data);
+      } else if (code) {
+        // Use public share endpoint for shared videos (no auth required)
+        const response = await fetch(`${process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3001'}/api/videos/share/${code}`);
+        if (!response.ok) {
+          throw new Error('Failed to load shared video');
+        }
+        const data = await response.json();
+        setVideo(data.video);
+      } else {
+        // Use authenticated endpoint
+        const data = await videos.get(videoId);
+        setVideo(data.video);
+      }
+    } catch (err: any) {
+      setError(err.message || 'Failed to load video');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  // Load saved fighter selection when video loads
+  useEffect(() => {
+    if (video?.user_fighter_id) {
+      setSelectedFighter(video.user_fighter_id);
+      console.log(`✅ Loaded saved fighter selection: ${video.user_fighter_id}`);
+    }
+  }, [video?.user_fighter_id]);
+
+  // Handle fighter selection and save to database
+  const handleFighterSelect = async (fighterId: string) => {
+    // Update local state immediately for responsive UI
+    setSelectedFighter(fighterId);
+    setCurrentMomentIndex(0); // Reset carousel when fighter changes
+
+    // Save to database (only for authenticated users, not demo/shared videos)
+    if (!isEmbed && !isShared && videoId !== DEMO_VIDEO_ID) {
+      try {
+        await videos.selectFighter(videoId, fighterId);
+        console.log(`✅ Saved fighter selection: ${fighterId}`);
+      } catch (error) {
+        console.error('Failed to save fighter selection:', error);
+        // Don't show error to user, just log it
+      }
+    }
+  };
+
+  const jumpToTime = (time: number) => {
+    if (videoRef.current) {
+      videoRef.current.currentTime = time;
+      videoRef.current.play();
+    }
+  };
+
+  const handleEventClick = (timestamp: number, index: number) => {
+    jumpToTime(timestamp);
+  };
+
+  const getQualityEmoji = (quality: string | undefined, isSubmission: boolean = false) => {
+    if (!quality) return '⚪';
+    // Submission gets special emoji
+    if (isSubmission) {
+      if (quality === 'blunder') return '💀'; // Got submitted
+      if (quality === 'excellent') return '⚔️'; // Got the submission
+    }
+    // Normal quality indicators
+    if (quality === 'excellent' || quality === 'good') return '🟢';
+    if (quality === 'inaccuracy') return '🟡';
+    if (quality === 'mistake') return '🟠';
+    if (quality === 'blunder') return '🔴';
+    return '⚪';
+  };
+
+  // Get point badge component (replaces emoji with number in colored circle)
+  const getPointBadge = (points: number, quality: string | undefined, isSubmission: boolean = false) => {
+    if (points === 0) return null; // Don't show badge if no points
+
+    // Determine color based on points value
+    let bgColor = 'bg-green-500'; // Default green for scoring
+    let textColor = 'text-white';
+
+    if (isSubmission && points === 10) {
+      bgColor = 'bg-purple-600'; // Submission points are purple
+    } else if (points >= 3) {
+      bgColor = 'bg-green-500'; // Position/pass points are green
+    } else if (points >= 2) {
+      bgColor = 'bg-blue-500'; // Sweep/escape points are blue
+    }
+
+    return (
+      <span className={`inline-flex items-center justify-center w-5 h-5 rounded-full ${bgColor} ${textColor} font-display text-[10px] font-bold`}>
+        {points}
+      </span>
+    );
+  };
+
+  const handlePlayPause = () => {
+    if (!videoRef.current) return;
+    if (isPlaying) {
+      videoRef.current.pause();
+    } else {
+      videoRef.current.play();
+    }
+  };
+
+  const handleRewind = () => {
+    if (videoRef.current) {
+      videoRef.current.currentTime = Math.max(0, videoRef.current.currentTime - 5);
+    }
+  };
+
+  const handleFastForward = () => {
+    if (videoRef.current) {
+      videoRef.current.currentTime = Math.min(videoRef.current.duration, videoRef.current.currentTime + 10);
+    }
+  };
+
+  const handleMuteToggle = () => {
+    if (videoRef.current) {
+      videoRef.current.muted = !videoRef.current.muted;
+      setIsMuted(!isMuted);
+    }
+  };
+
+  const handleRotate = () => {
+    setRotation((prev) => (prev + 90) % 360);
+  };
+
+  const formatTime = (seconds: number) => {
+    const mins = Math.floor(seconds / 60);
+    const secs = Math.floor(seconds % 60);
+    return `${mins}:${secs.toString().padStart(2, '0')}`;
+  };
+
+  const handleShare = () => {
+    if (!video?.share_code) return;
+    
+    // Use production URL for sharing (not localhost)
+    const baseUrl = process.env.NEXT_PUBLIC_SITE_URL || window.location.origin;
+    const shareUrl = `${baseUrl}/share/${video.share_code}`;
+    navigator.clipboard.writeText(shareUrl);
+    setShareCopied(true);
+    
+    setTimeout(() => {
+      setShareCopied(false);
+    }, 3000);
+  };
+
+  const handleDownload = async () => {
+    if (!video?.video_url) return;
+    
+    try {
+      // Fetch the video
+      const response = await fetch(video.video_url);
+      const blob = await response.blob();
+      
+      // Create a download link
+      const url = window.URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${video.title || 'video'}.mp4`;
+      document.body.appendChild(a);
+      a.click();
+      
+      // Clean up
+      window.URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+    } catch (err) {
+      console.error('Download failed:', err);
+      // If CORS prevents direct download, open in new tab
+      window.open(video.video_url, '_blank');
+    }
+  };
+
+  // Detect if we have dual-perspective format
+  const isDualPerspective = () => {
+    const events = getEvents(video);
+    return events[0]?.perspectives !== undefined;
+  };
+
+  // Get fighter IDs from perspectives
+  const getFighterIds = (): [string, string] => {
+    const events = getEvents(video);
+    if (events.length === 0) return ['', ''];
+    
+    if (isDualPerspective()) {
+      const perspectives = events[0].perspectives || {};
+      const ids = Object.keys(perspectives);
+      return [ids[0] || '', ids[1] || ''];
+    }
+    
+    // Legacy format
+    return ['fighter1', 'fighter2'];
+  };
+
+  // Format fighter ID as nice label
+  const formatFighterLabel = (fighterId: string): string => {
+    if (!fighterId) return '';
+    // "dark_gi_kneeling" → "DARK GI, KNEELING"
+    return fighterId.split('_').map(word => word.toUpperCase()).join(' ').replace(' GI ', ' GI, ');
+  };
+
+
+  const getFighterLabels = () => {
+    const [fighter1Id, fighter2Id] = getFighterIds();
+    return {
+      fighter1Label: formatFighterLabel(fighter1Id),
+      fighter2Label: formatFighterLabel(fighter2Id),
+    };
+  };
+
+  // Get mistakes for a specific fighter, sorted by severity
+  const getMistakesForFighter = (fighterId: string) => {
+    const events = getEvents(video);
+    if (!events || events.length === 0) return [];
+    
+    const mistakes: Array<{
+      event: Event;
+      eventIndex: number;
+      quality: string;
+      perspective: Perspective;
+    }> = [];
+    
+    events.forEach((event, idx) => {
+      if (isDualPerspective() && event.perspectives) {
+        const perspective = event.perspectives[fighterId];
+        if (perspective && ['blunder', 'mistake', 'inaccuracy'].includes(perspective.quality)) {
+          mistakes.push({ event, eventIndex: idx, quality: perspective.quality, perspective });
+        }
+      } else if (event.fighter === fighterId && event.quality && ['blunder', 'mistake', 'inaccuracy'].includes(event.quality)) {
+        // Legacy format
+        mistakes.push({ 
+          event, 
+          eventIndex: idx, 
+          quality: event.quality,
+          perspective: {
+            quality: event.quality,
+            points: 0,
+            analysis: event.description || '',
+            betterMove: event.betterMove,
+            whyBad: event.whyBad,
+            consequence: event.consequence,
+            drills: event.drills
+          }
+        });
+      }
+    });
+    
+    // Sort by timestamp (chronological order)
+    mistakes.sort((a, b) => a.event.timestamp - b.event.timestamp);
+    
+    return mistakes;
+  };
+
+  // Count mistakes by type for a fighter
+  const getMistakeCounts = (fighterId: string) => {
+    const mistakes = getMistakesForFighter(fighterId);
+    return {
+      blunders: mistakes.filter(m => m.quality === 'blunder').length,
+      mistakes: mistakes.filter(m => m.quality === 'mistake').length,
+      inaccuracies: mistakes.filter(m => m.quality === 'inaccuracy').length,
+    };
+  };
+
+  if (loading) {
+    return (
+      <div className="min-h-screen bg-black text-[#FFB000]">
+        {/* Header Skeleton */}
+        <header className="border-b border-[#FFB000]/30">
+          <div className="max-w-7xl mx-auto px-4 py-4 flex items-center gap-4">
+            <div className="h-6 w-20 bg-[#FFB000]/20 animate-pulse"></div>
+            <div className="h-6 w-48 bg-[#FFB000]/20 animate-pulse"></div>
+            <div className="ml-auto h-6 w-24 bg-[#FFB000]/20 animate-pulse"></div>
+          </div>
+        </header>
+
+        {/* VCR Container Skeleton */}
+        <div className="w-full px-4 sm:px-8 py-4 sm:py-8">
+          <div className="border-4 border-[#FFB000] bg-black shadow-[0_0_30px_rgba(255,176,0,0.3)]">
+            {/* VCR Status Bar Skeleton */}
+            <div className="flex justify-between items-center px-4 py-2 border-b-2 border-[#FFB000]/30 bg-black">
+              <div className="flex items-center gap-4">
+                <div className="h-4 w-12 bg-[#FFB000]/20 animate-pulse"></div>
+                <div className="h-4 w-24 bg-[#FFB000]/20 animate-pulse"></div>
+              </div>
+              <div className="h-4 w-20 bg-[#FFB000]/20 animate-pulse"></div>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-5 gap-0">
+              {/* Video Player Skeleton */}
+              <div className="md:col-span-3">
+                <div className="border-2 border-[#FFB000]/30 bg-black relative">
+                  <div className="aspect-video bg-black/80 flex items-center justify-center">
+                    <div className="font-display text-2xl text-[#FFB000]/50 animate-pulse">LOADING VIDEO...</div>
+                  </div>
+                  {/* Controls Skeleton */}
+                  <div className="bg-black border-t-2 border-[#FFB000]/30 p-3">
+                    <div className="h-2 bg-[#FFB000]/20 mb-3 animate-pulse"></div>
+                    <div className="flex items-center justify-center gap-4">
+                      <div className="h-10 w-24 bg-[#FFB000]/20 animate-pulse"></div>
+                      <div className="h-10 w-32 bg-[#FFB000]/20 animate-pulse"></div>
+                      <div className="h-10 w-24 bg-[#FFB000]/20 animate-pulse"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Timeline Skeleton */}
+              <div className="md:col-span-2">
+                <div className="border-2 border-[#FFB000]/30 p-3 bg-black h-full">
+                  <div className="h-4 w-32 bg-[#FFB000]/20 mb-3 animate-pulse"></div>
+                  <div className="space-y-2">
+                    {[1, 2, 3, 4, 5].map((i) => (
+                      <div key={i} className="h-16 bg-[#FFB000]/10 animate-pulse"></div>
+                    ))}
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (error || !video) {
+    return (
+      <div className="min-h-screen bg-black text-[#FFB000] flex items-center justify-center">
+        <div className="text-center">
+          <div className="font-display text-2xl mb-4">FAILED TO LOAD VIDEO</div>
+          <Link href="/dashboard" className="text-[#FFB000] hover:text-[#FFB000]/80 font-display">
+            ← BACK TO DASHBOARD
+          </Link>
+        </div>
+      </div>
+    );
+  }
+
+  // If in embed mode, render without header and outer frame
+  if (isEmbed) {
+  return (
+      <div className="bg-black text-[#FFB000] h-full">
+          {/* Video + Timeline Row */}
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-0 h-full">
+            {/* Video Player (3/5 width = 60%) */}
+            <div className="md:col-span-3">
+              <div className="border-2 border-[#FFB000]/30 bg-black relative">
+                {video.video_url ? (
+                  <>
+                    <div className="w-full flex items-center justify-center bg-black overflow-hidden" style={{ minHeight: '400px' }}>
+                    <video
+                      ref={videoRef}
+                        className="cursor-pointer"
+                        style={{ 
+                          transform: `rotate(${rotation}deg)`,
+                          transformOrigin: 'center center',
+                          width: rotation === 90 || rotation === 270 ? 'auto' : '100%',
+                          height: rotation === 90 || rotation === 270 ? '70vh' : 'auto',
+                          maxHeight: '80vh',
+                        }}
+                      autoPlay
+                      playsInline
+                      webkit-playsinline="true"
+                      controls={false}
+                      preload="metadata"
+                      onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                      onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+                      onPlay={() => setIsPlaying(true)}
+                      onPause={() => setIsPlaying(false)}
+                      onClick={handlePlayPause}
+                    >
+                      <source src={video.video_url} type="video/mp4" />
+                      Your browser does not support the video tag.
+                    </video>
+                    </div>
+
+                    {/* Custom VCR Controls */}
+                    <div className="bg-black border-t-2 border-[#FFB000]/30 p-3">
+                      {/* Progress Bar - Enhanced click area */}
+                      <div className="mb-3">
+                        <div
+                          className="py-2 cursor-pointer"
+                          onClick={(e) => {
+                            if (!videoRef.current) return;
+                            const barElement = e.currentTarget.querySelector('.progress-bar');
+                            if (!barElement) return;
+                            const rect = barElement.getBoundingClientRect();
+                            const percent = (e.clientX - rect.left) / rect.width;
+                            const duration = videoRef.current.duration;
+                            if (duration && isFinite(duration)) {
+                              videoRef.current.currentTime = percent * duration;
+                            }
+                          }}
+                        >
+                          <div className="progress-bar h-2 bg-[#FFB000]/20 relative">
+                          <div
+                            className="h-full bg-[#FFB000] transition-all"
+                            style={{ width: `${(currentTime / (duration || 1)) * 100}%` }}
+                          />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Control Buttons */}
+                      <div className="flex items-center justify-center gap-2 relative">
+                        <button
+                          onClick={handleRewind}
+                          className="px-3 sm:px-4 py-3 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-xs sm:text-sm transition-all"
+                        >
+                          <span className="hidden sm:inline">«« </span>-5<span className="hidden sm:inline">S</span>
+                        </button>
+                        <button
+                          onClick={handlePlayPause}
+                          className="px-4 sm:px-6 py-3 min-h-[44px] bg-[#FFB000] hover:bg-[#FFB000]/90 text-black font-display text-base sm:text-lg transition-all btn-bevel"
+                        >
+                          {isPlaying ? (<><span className="hidden sm:inline">|| </span>PAUSE</>) : (<><span className="hidden sm:inline">&gt; </span>PLAY</>)}
+                        </button>
+                        <button
+                          onClick={handleFastForward}
+                          className="px-3 sm:px-4 py-3 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-xs sm:text-sm transition-all"
+                        >
+                          +10<span className="hidden sm:inline">S »»</span>
+                        </button>
+                        <div className="absolute right-0 flex items-center gap-2">
+                          <button
+                            onClick={handleMuteToggle}
+                            className="px-3 py-2 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-sm transition-all"
+                          >
+                            {isMuted ? '[UNMUTE]' : '[MUTE]'}
+                          </button>
+                          <button
+                            onClick={handleRotate}
+                            className="px-3 py-2 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-sm transition-all"
+                          >
+                            [↻]
+                        </button>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="aspect-video flex items-center justify-center text-[#FFB000]/50 font-display">
+                    NO VIDEO AVAILABLE
+                  </div>
+                )}
+              </div>
+
+              {/* Position Timeline */}
+              {video.status === 'completed' && video.ai_analysis && typeof video.ai_analysis === 'object' && 'position_timeline' in video.ai_analysis && video.ai_analysis.position_timeline && (
+                <PositionTimeline
+                  data={video.ai_analysis.position_timeline}
+                  currentTime={currentTime}
+                  onSeek={jumpToTime}
+                />
+              )}
+            </div>
+
+            {/* Timeline Sidebar (2/5 width = 40%) */}
+            <div className="md:col-span-2">
+            <div className="border-2 border-[#FFB000]/30 p-3 bg-black md:max-h-[calc(100vh-200px)] md:overflow-y-auto flex flex-col">
+
+              {/* KEY MOMENT CAROUSEL - Only shown after fighter selection */}
+              {selectedFighter && (() => {
+                const keyMoments = getKeyMoments(video);
+                // Filter to only the selected fighter's moments
+                const fighterMoments = keyMoments.filter((moment: any) =>
+                  moment.fighter === selectedFighter
+                );
+
+                if (fighterMoments.length === 0) return null;
+
+                const currentMoment = fighterMoments[currentMomentIndex];
+                const totalMoments = fighterMoments.length;
+
+                return (
+                  <div className="mb-4 pb-4 border-b-2 border-[#FFB000]/50 flex-shrink-0">
+                    {/* Header */}
+                    <h2 className="font-display text-sm mb-3 text-[#FFB000] flex items-center gap-2">
+                      <span>🔑</span>
+                      <span>KEY MOMENT {currentMomentIndex + 1}/{totalMoments}</span>
+                    </h2>
+
+                    {/* Moment Card - Entire card is clickable */}
+                    <button
+                      onClick={() => jumpToTime(currentMoment.timestamp)}
+                      className="w-full text-left p-4 border-2 border-[#FFB000]/30 hover:border-[#FFB000] bg-black hover:bg-[#FFB000]/5 transition-all cursor-pointer"
+                    >
+                      {/* Timestamp + Title */}
+                      <div className="font-display text-sm text-[#FFB000] mb-3">
+                        {formatTime(currentMoment.timestamp)} - {currentMoment.title}
+                      </div>
+
+                      {/* What you did wrong */}
+                      {(currentMoment as any).what_you_did && (
+                        <div className="mb-3">
+                          <div className="font-display text-xs text-red-400 mb-1">
+                            ❌ What you did:
+                          </div>
+                          <div className="text-xs text-[#FFB000]/80 leading-relaxed">
+                            {(currentMoment as any).what_you_did}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* What to do instead */}
+                      {(currentMoment as any).what_to_do_instead && (
+                        <div>
+                          <div className="font-display text-xs text-green-400 mb-1">
+                            ✅ What to do instead:
+                          </div>
+                          <div className="text-xs text-[#FFB000]/80 leading-relaxed">
+                            {(currentMoment as any).what_to_do_instead}
+                          </div>
+                        </div>
+                      )}
+                    </button>
+
+                    {/* Navigation Buttons */}
+                    <div className="flex gap-2 mt-3">
+                      <button
+                        onClick={() => setCurrentMomentIndex(Math.max(0, currentMomentIndex - 1))}
+                        disabled={currentMomentIndex === 0}
+                        className={`flex-1 px-3 py-2 border-2 font-display text-xs transition-all ${
+                          currentMomentIndex === 0
+                            ? 'border-[#FFB000]/20 text-[#FFB000]/30 cursor-not-allowed'
+                            : 'border-[#FFB000]/50 text-[#FFB000] hover:bg-[#FFB000]/10'
+                        }`}
+                      >
+                        ← PREV
+                      </button>
+                      <button
+                        onClick={() => setCurrentMomentIndex(Math.min(totalMoments - 1, currentMomentIndex + 1))}
+                        disabled={currentMomentIndex === totalMoments - 1}
+                        className={`flex-1 px-3 py-2 border-2 font-display text-xs transition-all ${
+                          currentMomentIndex === totalMoments - 1
+                            ? 'border-[#FFB000]/20 text-[#FFB000]/30 cursor-not-allowed'
+                            : 'border-[#FFB000]/50 text-[#FFB000] hover:bg-[#FFB000]/10'
+                        }`}
+                      >
+                        NEXT →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <h2 className="font-display text-sm mb-3 border-b border-[#FFB000]/30 pb-2 text-[#FFB000] flex-shrink-0">MATCH TIMELINE</h2>
+
+              {video.status === 'processing' && (
+                <div className="text-center py-8 text-[#FFB000]/50">
+                  <div className="text-2xl mb-4 font-display animate-pulse">[...]</div>
+                  <div className="font-display">AI IS ANALYZING YOUR ROLL{dots}</div>
+                  <div className="text-sm mt-2">
+                    {elapsedTime > 0 ? (
+                      <>
+                        PROCESSING FOR {Math.floor(elapsedTime / 60)}M {elapsedTime % 60}S
+                        <div className="text-xs mt-1 text-[#FFB000]/30">
+                          AUTO-REFRESHING EVERY 5 SECONDS...
+                        </div>
+                      </>
+                    ) : (
+                      'USUALLY TAKES 2-3 MINUTES'
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {video.status === 'pending' && (
+                <div className="text-center py-8 text-[#FFB000]/50">
+                  <div className="text-2xl mb-4 font-display">[||]</div>
+                  <div className="font-display">WAITING TO PROCESS</div>
+                </div>
+              )}
+
+              {video.status === 'completed' && getEvents(video).length === 0 && (
+                <div className="text-center py-8 text-[#FFB000]/50">
+                  <div className="text-2xl mb-4 font-display">[ ]</div>
+                  <div className="font-display">NO EVENTS DETECTED</div>
+                </div>
+              )}
+
+              {video.status === 'completed' && getEvents(video).length > 0 && (
+                <>
+                  {/* Final Score Display */}
+                  {(() => {
+                    const [fighter1Id, fighter2Id] = getFighterIds();
+                    const { fighter1Label, fighter2Label } = getFighterLabels();
+                    const matchSummary = getMatchSummary(video);
+                    
+                    if (!matchSummary) return null;
+                    
+                    const finalScores = matchSummary.final_scores || {};
+                    const fighter1Score = finalScores[fighter1Id] || 0;
+                    const fighter2Score = finalScores[fighter2Id] || 0;
+                    const winner = fighter1Score > fighter2Score ? fighter1Id : (fighter2Score > fighter1Score ? fighter2Id : null);
+                    
+                    return (
+                      <div className="mb-4 p-3 border-2 border-[#FFB000] bg-black">
+                        <div className="text-xs font-display text-[#FFB000]/70 mb-2 text-center">
+                          🏆 FINAL SCORE
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                          <div className="text-center">
+                            <div className="text-xs font-display text-blue-400 mb-1 truncate">
+                              {fighter1Label}
+                            </div>
+                            <div className="text-3xl font-display text-[#FFB000]">
+                              {fighter1Score}
+                            </div>
+                        </div>
+                          <div className="text-center">
+                            <div className="text-xs font-display text-orange-400 mb-1 truncate">
+                              {fighter2Label}
+                        </div>
+                            <div className="text-3xl font-display text-[#FFB000]">
+                              {fighter2Score}
+                        </div>
+                        </div>
+                        </div>
+                        {winner && (
+                          <div className="text-center font-display text-xs text-[#FFB000]/70 mt-2">
+                            {formatFighterLabel(winner).toUpperCase()} WINS
+                        </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {/* Timeline Events - Centered with Side Emojis */}
+                  <div className="space-y-1 max-h-[50vh] overflow-y-auto pr-1 scrollbar-thin scrollbar-thumb-[#FFB000]/50 scrollbar-track-black">
+                    {getEvents(video).map((event, idx) => {
+                      const events = getEvents(video);
+                      const isActive = currentTime >= event.timestamp && 
+                        (idx === events.length - 1 || currentTime < events[idx + 1].timestamp);
+                      const [fighter1Id, fighter2Id] = getFighterIds();
+                      
+                      const fighter1Quality = event.perspectives?.[fighter1Id]?.quality || '';
+                      const fighter2Quality = event.perspectives?.[fighter2Id]?.quality || '';
+                      const fighter1Points = Number(event.perspectives?.[fighter1Id]?.points) || 0;
+                      const fighter2Points = Number(event.perspectives?.[fighter2Id]?.points) || 0;
+                      const isSubmission = event.submission === true;
+                      const isFlair = event.flair === true;
+                      
+                      // AGGRESSIVE DEBUG
+                      if (idx === 1) {
+                        console.log('🔍 EVENT DEBUG:', {
+                          title: event.title,
+                          fighter1Id,
+                          fighter2Id,
+                          perspectiveKeys: Object.keys(event.perspectives || {}),
+                          fighter1Perspective: event.perspectives?.[fighter1Id],
+                          fighter2Perspective: event.perspectives?.[fighter2Id],
+                          fighter1Points,
+                          fighter2Points,
+                          fighter1PointsRaw: event.perspectives?.[fighter1Id]?.points,
+                          fighter2PointsRaw: event.perspectives?.[fighter2Id]?.points
+                        });
+                      }
+                      
+                      // Calculate running total at this event
+                      const runningScores = calculateMatchScores(events, event.timestamp, fighter1Id, fighter2Id);
+                      
+                      return (
+                        <button
+                          key={idx}
+                          onClick={() => {
+                            jumpToTime(event.timestamp);
+                            setSelectedEvent(idx);
+                          }}
+                          className={`w-full text-left transition-all border-l-2 ${
+                            isActive
+                              ? 'bg-green-900/20 border-l-green-500'
+                              : 'border-l-[#FFB000]/20 bg-black hover:bg-[#FFB000]/5'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2 py-2 px-2">
+                            {/* Left Fighter Emoji */}
+                            <span className="text-base min-w-[24px] text-center">
+                              {fighter1Quality && getQualityEmoji(fighter1Quality, isSubmission)}
+                            </span>
+
+                            {/* Event Info (Centered) */}
+                            <div className="flex-1 text-center">
+                              <div className="font-display text-[10px] text-[#FFB000]/70">
+                                {formatTime(event.timestamp)}
+                                {isFlair && ' ⚡'}
+                              </div>
+                              <div className="font-display text-xs text-[#FFB000] mt-0.5">
+                                {(event.title || 'EVENT').toUpperCase()}
+                                {/* Add points inline after title if scored */}
+                                {fighter1Points > 0 && (
+                                  <span className="text-green-400 font-bold"> +{fighter1Points}</span>
+                                )}
+                                {fighter2Points > 0 && (
+                                  <span className="text-green-400 font-bold"> +{fighter2Points}</span>
+                                )}
+                              </div>
+                              {/* Show running score if any points scored */}
+                              {(fighter1Points > 0 || fighter2Points > 0) && (
+                                <div className="font-display text-[9px] text-[#FFB000]/60 mt-0.5">
+                                  [{runningScores.fighter1}-{runningScores.fighter2}]
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Right Fighter Emoji */}
+                            <span className="text-base min-w-[24px] text-center">
+                              {fighter2Quality && getQualityEmoji(fighter2Quality, isSubmission)}
+                            </span>
+                          </div>
+                          
+                          {/* Expanded details on click (if selected) */}
+                          {selectedEvent === idx && isDualPerspective() && event.perspectives && 
+                           event.perspectives[fighter1Id] && event.perspectives[fighter2Id] && (
+                            <div className="px-2 pb-2 text-[10px] bg-[#FFB000]/5 border-t border-[#FFB000]/20">
+                              <div className="grid grid-cols-2 gap-1 mt-2">
+                                {/* Fighter 1 Analysis */}
+                                <div className="border-l-2 border-blue-500 pl-2 py-1.5 bg-blue-900/10">
+                                  <div className="text-blue-400 font-display text-[9px] mb-1">
+                                    {formatFighterLabel(fighter1Id)}
+                                  </div>
+                                  <div className="text-[#FFB000]/90 leading-tight">
+                                    {event.perspectives[fighter1Id].analysis}
+                                  </div>
+                                </div>
+                                
+                                {/* Fighter 2 Analysis */}
+                                <div className="border-l-2 border-orange-500 pl-2 py-1.5 bg-orange-900/10">
+                                  <div className="text-orange-400 font-display text-[9px] mb-1">
+                                    {formatFighterLabel(fighter2Id)}
+                                  </div>
+                                  <div className="text-[#FFB000]/90 leading-tight">
+                                    {event.perspectives[fighter2Id].analysis}
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+            </div>
+          </div>
+
+              {/* Fighter Analysis Section - CONSOLIDATED */}
+          {video.status === 'completed' && getEvents(video).length > 0 && (
+            <div className="border-t-2 border-[#FFB000]/30 bg-black p-6">
+              {/* Single Fighter Selection with Full Stats */}
+              <div className="mb-8">
+                <h2 className="font-display text-sm mb-4 text-[#FFB000]">WHICH FIGHTER ARE YOU?</h2>
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                  {(() => {
+                    const [fighter1Id, fighter2Id] = getFighterIds();
+                    const matchSummary = getMatchSummary(video);
+                    const finalScores = matchSummary?.final_scores || {};
+                    const fighter1Score = finalScores[fighter1Id] || 0;
+                    const fighter2Score = finalScores[fighter2Id] || 0;
+                    const fighter1Counts = getMistakeCounts(fighter1Id);
+                    const fighter2Counts = getMistakeCounts(fighter2Id);
+                    const fighterStats = getFighterStats(video);
+                    const fighter1Stats = fighterStats?.[fighter1Id];
+                    const fighter2Stats = fighterStats?.[fighter2Id];
+                    
+                    return (
+                      <>
+                        <button
+                          onClick={() => handleFighterSelect(fighter1Id)}
+                          className={`p-4 border-2 transition-all font-display text-left ${
+                            selectedFighter === fighter1Id
+                              ? 'border-blue-500 bg-blue-900/20'
+                              : 'border-[#FFB000]/30 hover:border-blue-500/50'
+                          }`}
+                        >
+                          <div className="text-lg text-blue-400 mb-2">
+                            {formatFighterLabel(fighter1Id)}
+                          </div>
+                          <div className="text-3xl text-[#FFB000] mb-3">
+                            {fighter1Score} pts
+                          </div>
+                          {/* Simplified Stats - Just subs and blunders */}
+                          <div className="text-xs text-[#FFB000]/70 font-display space-y-1">
+                            {fighter1Stats && (
+                              <>
+                                <div className="text-[#00ff88]">💀 {fighter1Stats.submissions || 0} sub{fighter1Stats.submissions !== 1 ? 's' : ''}</div>
+                                <div className="text-red-400">🔴 {fighter1Counts.blunders || 0} blunder{fighter1Counts.blunders !== 1 ? 's' : ''}</div>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                        
+                        <button
+                          onClick={() => handleFighterSelect(fighter2Id)}
+                          className={`p-4 border-2 transition-all font-display text-left ${
+                            selectedFighter === fighter2Id
+                              ? 'border-orange-500 bg-orange-900/20'
+                              : 'border-[#FFB000]/30 hover:border-orange-500/50'
+                          }`}
+                        >
+                          <div className="text-lg text-orange-400 mb-2">
+                            {formatFighterLabel(fighter2Id)}
+                          </div>
+                          <div className="text-3xl text-[#FFB000] mb-3">
+                            {fighter2Score} pts
+                          </div>
+                          {/* Simplified Stats - Just subs and blunders */}
+                          <div className="text-xs text-[#FFB000]/70 font-display space-y-1">
+                            {fighter2Stats && (
+                              <>
+                                <div className="text-[#00ff88]">💀 {fighter2Stats.submissions || 0} sub{fighter2Stats.submissions !== 1 ? 's' : ''}</div>
+                                <div className="text-red-400">🔴 {fighter2Counts.blunders || 0} blunder{fighter2Counts.blunders !== 1 ? 's' : ''}</div>
+                              </>
+                            )}
+                          </div>
+                        </button>
+                      </>
+                    );
+                  })()}
+                </div>
+              </div>
+              
+              {/* Your Analysis - Mistakes Section */}
+              {selectedFighter ? (
+                <div>
+                  <h2 className="font-display text-lg mb-6 text-[#FFB000]">
+                    YOUR ANALYSIS - {formatFighterLabel(selectedFighter)}
+                  </h2>
+                  
+                  {(() => {
+                    const mistakes = getMistakesForFighter(selectedFighter);
+                    const fighterStats = getFighterStats(video);
+                    const stats = fighterStats?.[selectedFighter];
+                    const [fighter1Id, fighter2Id] = getFighterIds();
+                    const opponentId = selectedFighter === fighter1Id ? fighter2Id : fighter1Id;
+                    const opponentStats = fighterStats?.[opponentId];
+                    const counts = getMistakeCounts(selectedFighter);
+                    
+                    if (mistakes.length === 0) {
+                      return (
+                        <div className="text-center py-12 border border-[#FFB000]/30 bg-black">
+                          <div className="text-2xl mb-4">✅</div>
+                          <div className="font-display text-sm text-[#FFB000]">
+                            NO MAJOR MISTAKES DETECTED
+                          </div>
+                          <div className="text-xs text-[#FFB000]/50 mt-2">
+                            Great performance!
+                          </div>
+                        </div>
+                      );
+                    }
+                    
+                    return (
+                      <div className="space-y-6">
+                        {/* Mistakes List - Direct and concise */}
+                        <div className="space-y-3 mb-6">
+                        {mistakes.map(({ event, eventIndex, quality, perspective }) => (
+                          <button
+                            key={eventIndex}
+                            onClick={() => {
+                              jumpToTime(event.timestamp);
+                              setSelectedEvent(eventIndex);
+                            }}
+                              className="w-full text-left border-2 border-[#FFB000]/30 bg-black/50 p-4 hover:border-[#FFB000] hover:bg-[#FFB000]/5 transition-all"
+                            >
+                              <div className="flex items-start gap-3">
+                                <div className="text-xl flex-shrink-0">
+                                    {quality === 'blunder' && '🔴'}
+                                    {quality === 'mistake' && '🟠'}
+                                    {quality === 'inaccuracy' && '🟡'}
+                                </div>
+                                <div className="flex-1">
+                                  <div className="font-display text-sm text-[#FFB000] mb-2">
+                                    {quality.toUpperCase()} @ {formatTime(event.timestamp)} - {event.title.toUpperCase()}
+                                  </div>
+                                  <div className="text-xs text-[#FFB000]/80 space-y-1">
+                                    <div>• {perspective.analysis}</div>
+                                    {perspective.consequence && (
+                                      <div>• {perspective.consequence}</div>
+                                    )}
+                                  </div>
+                                </div>
+                              </div>
+                            </button>
+                          ))}
+                        </div>
+
+                        {/* How To Fix section */}
+                        <div className="border-2 border-blue-500/50 bg-blue-900/10 p-6 mb-6">
+                          <div className="font-display text-sm text-blue-400 mb-4">🎯 HOW TO FIX THESE:</div>
+                          <div className="space-y-2">
+                            {mistakes.map(({ event, eventIndex, quality, perspective }) => 
+                              perspective.betterMove && (
+                                <div key={eventIndex} className="text-xs text-[#FFB000]/90 flex gap-2">
+                                  <span className="text-green-400 flex-shrink-0">✅</span>
+                                  <span>{perspective.betterMove}</span>
+                                </div>
+                              )
+                            )}
+                          </div>
+                        </div>
+
+                        {/* Training Drills - Collect all unique drills */}
+                        {(() => {
+                          const allDrills: any[] = [];
+                          const seenDrillIds = new Set();
+                          
+                          mistakes.forEach(({ perspective }) => {
+                            if (perspective.drills) {
+                              perspective.drills.forEach((drill: any) => {
+                                if (!seenDrillIds.has(drill.id)) {
+                                  seenDrillIds.add(drill.id);
+                                  allDrills.push(drill);
+                                }
+                              });
+                            }
+                          });
+
+                          if (allDrills.length === 0) return null;
+
+                          return (
+                            <div className="border-2 border-[#FFB000] bg-black p-6">
+                              <div className="font-display text-sm text-[#FFB000] mb-4">📚 TRAINING DRILLS:</div>
+                              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                                {allDrills.slice(0, 4).map((drill: any) => (
+                                  <div key={drill.id} className="border border-[#FFB000]/30 bg-black/50 overflow-hidden">
+                                    {/* Video */}
+                                    <div>
+                                      {expandedDrill === drill.id ? (
+                                        <div className="relative" style={{ paddingBottom: '56.25%' }}>
+                                          <iframe
+                                            src={`https://www.youtube.com/embed/${drill.youtube_id}?autoplay=1`}
+                                            title={drill.title}
+                                            className="absolute top-0 left-0 w-full h-full"
+                                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                            allowFullScreen
+                                          />
+                                          <button
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setExpandedDrill(null);
+                                            }}
+                                            className="absolute top-2 right-2 z-10 px-2 py-1 bg-black/80 text-white text-xs hover:bg-black"
+                                          >
+                                            ✕
+                                          </button>
+                                        </div>
+                                      ) : (
+                                        <div 
+                                          className="relative cursor-pointer group"
+                                          onClick={(e) => {
+                                            e.stopPropagation();
+                                            setExpandedDrill(drill.id);
+                                          }}
+                                        >
+                                          <img 
+                                            src={`https://img.youtube.com/vi/${drill.youtube_id}/mqdefault.jpg`}
+                                            alt={drill.title}
+                                            className="w-full"
+                                          />
+                                          <div className="absolute inset-0 flex items-center justify-center bg-black/40 group-hover:bg-black/60 transition-colors">
+                                            <div className="text-4xl text-white">▶</div>
+                                          </div>
+                                        </div>
+                                      )}
+                                    </div>
+                                    {/* Info */}
+                                    <div className="p-3">
+                                      <p className="font-display text-xs text-[#FFB000] mb-1">
+                                        {drill.title}
+                                      </p>
+                                      {drill.description && (
+                                        <p className="text-[10px] text-[#FFB000]/70 leading-relaxed">
+                                          {drill.description}
+                                        </p>
+                                      )}
+                                    </div>
+                                  </div>
+                                ))}
+                              </div>
+                            </div>
+                          );
+                        })()}
+                        </div>
+                      );
+                  })()}
+                  </div>
+              ) : (
+                <div className="text-center py-16 border-2 border-[#FFB000]/50 bg-black">
+                  <div className="text-4xl mb-4">👆</div>
+                  <div className="font-display text-xl text-[#FFB000] mb-2">
+                    SELECT A FIGHTER ABOVE
+                  </div>
+                  <div className="font-display text-sm text-[#FFB000]/70">
+                    Click on a fighter to view their detailed analysis
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+      </div>
+    );
+  }
+
+  // Full page mode with header and VCR frame
+  return (
+    <div className="min-h-screen bg-black text-[#FFB000]">
+      {/* Header */}
+      <header className="border-b border-[#FFB000]/30">
+        <div className="max-w-7xl mx-auto px-4 py-4 flex flex-wrap items-center gap-2 sm:gap-4">
+          <Link
+            href={videoId === DEMO_VIDEO_ID ? "/auth/login" : "/dashboard"}
+            className="text-[#FFB000]/70 hover:text-[#FFB000] transition-colors font-display text-sm sm:text-base min-h-[44px] flex items-center"
+          >
+            ← BACK
+          </Link>
+          <h1 className="font-display text-lg sm:text-2xl flex-1 min-w-0 truncate">
+            {videoId === DEMO_VIDEO_ID && <span className="text-xl mr-2">🎬</span>}
+            {video.title.toUpperCase()}
+          </h1>
+          <span
+            className={`px-2 sm:px-3 py-1 text-xs font-display border whitespace-nowrap ${
+              video.status === 'completed'
+                ? 'bg-[#FFB000]/20 text-[#FFB000] border-[#FFB000]/50'
+                : video.status === 'processing'
+                ? 'bg-yellow-900/20 text-yellow-400 border-yellow-400/50'
+                : 'bg-gray-800/20 text-gray-400 border-gray-400/50'
+            }`}
+          >
+            {video.status.toUpperCase()}
+                                  </span>
+          {video.status === 'completed' && (
+            <div className="flex gap-2">
+              {video.share_code && (
+                <button
+                  onClick={handleShare}
+                  className={`px-3 sm:px-4 py-2 font-display text-xs sm:text-sm border-2 transition-all min-h-[44px] ${
+                    shareCopied
+                      ? 'border-green-500 bg-green-500/20 text-green-400'
+                      : 'border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] hover:bg-[#FFB000]/5'
+                  }`}
+                  disabled={shareCopied}
+                >
+                  {shareCopied ? '✓ LINK COPIED!' : '📤 SHARE'}
+                </button>
+              )}
+              <button
+                onClick={handleDownload}
+                className="px-3 sm:px-4 py-2 font-display text-xs sm:text-sm border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] hover:bg-[#FFB000]/5 transition-all min-h-[44px]"
+                title="Download video"
+              >
+                💾 DOWNLOAD
+              </button>
+            </div>
+          )}
+        </div>
+      </header>
+
+      {/* Demo CTA Banner */}
+      {videoId === DEMO_VIDEO_ID && (
+        <div className="bg-[#FFB000] text-black py-3 px-4 text-center animate-pulse">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-center gap-3">
+            <span className="font-display text-lg font-bold">🎬 THIS IS A DEMO</span>
+            <span className="font-display">Want AI analysis of YOUR rolls?</span>
+            <Link
+              href="/auth/login"
+              className="px-6 py-2 bg-black text-[#FFB000] hover:bg-black/80 font-display font-bold border-2 border-black transition-colors"
+            >
+              {'>'} SIGN UP FREE
+            </Link>
+          </div>
+        </div>
+      )}
+
+      {/* Sticky Shared Video CTA Banner */}
+      {isShared && !isEmbed && (
+        <div className="sticky top-0 z-50 bg-[#FFB000] text-black py-2 px-4 border-b-2 border-black shadow-lg">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-center gap-2 sm:gap-4 text-center">
+            <span className="font-display text-sm sm:text-base">
+              👀 <span className="font-bold">Want AI analysis of YOUR rolls?</span>
+                                </span>
+            <Link
+              href="/auth/login"
+              className="px-4 sm:px-6 py-1.5 sm:py-2 bg-black text-[#FFB000] hover:bg-black/90 font-display font-bold text-sm sm:text-base border-2 border-black transition-colors whitespace-nowrap"
+            >
+              [SIGN UP FREE]
+            </Link>
+                                </div>
+        </div>
+      )}
+
+      {/* VCR Container */}
+      <div className="w-full px-4 sm:px-8 py-4 sm:py-8">
+        <div className="border-4 border-[#FFB000] bg-black vcr-inset">
+          {/* VCR Status Bar */}
+          <div className="flex justify-between items-center px-4 py-2 border-b-2 border-[#FFB000]/30 bg-black">
+            <div className="flex items-center gap-4 font-display text-xs text-[#FFB000]">
+              <span className="animate-pulse">[REC]</span>
+              <span>{formatTime(currentTime)} / {formatTime(duration)}</span>
+            </div>
+            <div className="text-xs text-[#FFB000]/50 font-display">
+              {new Date(video.created_at).toLocaleDateString('en-GB').toUpperCase()}
+            </div>
+          </div>
+
+          {/* Video + Timeline Row */}
+          <div className="grid grid-cols-1 md:grid-cols-5 gap-0">
+            {/* Video Player (3/5 width = 60%) */}
+            <div className="md:col-span-3">
+              <div className="border-2 border-[#FFB000]/30 bg-black relative">
+                {video.video_url ? (
+                  <>
+                    <div className="w-full flex items-center justify-center bg-black overflow-hidden" style={{ minHeight: '400px' }}>
+                      <video
+                        ref={videoRef}
+                        className="cursor-pointer"
+                        style={{ 
+                          transform: `rotate(${rotation}deg)`,
+                          transformOrigin: 'center center',
+                          width: rotation === 90 || rotation === 270 ? 'auto' : '100%',
+                          height: rotation === 90 || rotation === 270 ? '70vh' : 'auto',
+                          maxHeight: '80vh',
+                        }}
+                        autoPlay
+                        playsInline
+                        webkit-playsinline="true"
+                        controls={false}
+                        preload="metadata"
+                        onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                        onLoadedMetadata={(e) => setDuration(e.currentTarget.duration)}
+                        onPlay={() => setIsPlaying(true)}
+                        onPause={() => setIsPlaying(false)}
+                        onClick={handlePlayPause}
+                      >
+                        <source src={video.video_url} type="video/mp4" />
+                        Your browser does not support the video tag.
+                      </video>
+                    </div>
+
+                    {/* Custom VCR Controls */}
+                    <div className="bg-black border-t-2 border-[#FFB000]/30 p-3">
+                      {/* Progress Bar - Enhanced click area */}
+                      <div className="mb-3">
+                        <div
+                          className="py-2 cursor-pointer"
+                          onClick={(e) => {
+                            if (!videoRef.current) return;
+                            const barElement = e.currentTarget.querySelector('.progress-bar');
+                            if (!barElement) return;
+                            const rect = barElement.getBoundingClientRect();
+                            const percent = (e.clientX - rect.left) / rect.width;
+                            const duration = videoRef.current.duration;
+                            if (duration && isFinite(duration)) {
+                              videoRef.current.currentTime = percent * duration;
+                            }
+                          }}
+                        >
+                          <div className="progress-bar h-2 bg-[#FFB000]/20 relative">
+                          <div
+                            className="h-full bg-[#FFB000] transition-all"
+                            style={{ width: `${(currentTime / (duration || 1)) * 100}%` }}
+                          />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Control Buttons */}
+                      <div className="flex items-center justify-center gap-2 relative">
+                        <button
+                          onClick={handleRewind}
+                          className="px-3 sm:px-4 py-3 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-xs sm:text-sm transition-all"
+                        >
+                          <span className="hidden sm:inline">«« </span>-5<span className="hidden sm:inline">S</span>
+                        </button>
+                        <button
+                          onClick={handlePlayPause}
+                          className="px-4 sm:px-6 py-3 min-h-[44px] bg-[#FFB000] hover:bg-[#FFB000]/90 text-black font-display text-base sm:text-lg transition-all btn-bevel"
+                        >
+                          {isPlaying ? (<><span className="hidden sm:inline">|| </span>PAUSE</>) : (<><span className="hidden sm:inline">&gt; </span>PLAY</>)}
+                        </button>
+                        <button
+                          onClick={handleFastForward}
+                          className="px-3 sm:px-4 py-3 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-xs sm:text-sm transition-all"
+                        >
+                          +10<span className="hidden sm:inline">S »»</span>
+                        </button>
+                        <div className="absolute right-0 flex items-center gap-2">
+                          <button
+                            onClick={handleMuteToggle}
+                            className="px-3 py-2 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-sm transition-all"
+                          >
+                            {isMuted ? '[UNMUTE]' : '[MUTE]'}
+                          </button>
+                          <button
+                            onClick={handleRotate}
+                            className="px-3 py-2 min-h-[44px] bg-black border-2 border-[#FFB000]/50 hover:border-[#FFB000] text-[#FFB000] font-display text-sm transition-all"
+                          >
+                            [↻]
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+                  </>
+                ) : (
+                  <div className="aspect-video flex items-center justify-center text-[#FFB000]/50 font-display">
+                    NO VIDEO AVAILABLE
+                  </div>
+                )}
+              </div>
+
+              {/* Position Timeline */}
+              {video.status === 'completed' && video.ai_analysis && typeof video.ai_analysis === 'object' && 'position_timeline' in video.ai_analysis && video.ai_analysis.position_timeline && (
+                <PositionTimeline
+                  data={video.ai_analysis.position_timeline}
+                  currentTime={currentTime}
+                  onSeek={jumpToTime}
+                />
+              )}
+            </div>
+
+            {/* Timeline Sidebar (2/5 width = 40%) */}
+            <div className="md:col-span-2">
+            <div className="border-2 border-[#FFB000]/30 p-3 bg-black md:max-h-[calc(100vh-200px)] md:overflow-y-auto flex flex-col">
+
+              {/* KEY MOMENT CAROUSEL - Only shown after fighter selection */}
+              {selectedFighter && (() => {
+                const keyMoments = getKeyMoments(video);
+                // Filter to only the selected fighter's moments
+                const fighterMoments = keyMoments.filter((moment: any) =>
+                  moment.fighter === selectedFighter
+                );
+
+                if (fighterMoments.length === 0) return null;
+
+                const currentMoment = fighterMoments[currentMomentIndex];
+                const totalMoments = fighterMoments.length;
+
+                return (
+                  <div className="mb-4 pb-4 border-b-2 border-[#FFB000]/50 flex-shrink-0">
+                    {/* Header */}
+                    <h2 className="font-display text-sm mb-3 text-[#FFB000] flex items-center gap-2">
+                      <span>🔑</span>
+                      <span>KEY MOMENT {currentMomentIndex + 1}/{totalMoments}</span>
+                    </h2>
+
+                    {/* Moment Card - Entire card is clickable */}
+                    <button
+                      onClick={() => jumpToTime(currentMoment.timestamp)}
+                      className="w-full text-left p-4 border-2 border-[#FFB000]/30 hover:border-[#FFB000] bg-black hover:bg-[#FFB000]/5 transition-all cursor-pointer"
+                    >
+                      {/* Timestamp + Title */}
+                      <div className="font-display text-sm text-[#FFB000] mb-3">
+                        {formatTime(currentMoment.timestamp)} - {currentMoment.title}
+                      </div>
+
+                      {/* What you did wrong */}
+                      {(currentMoment as any).what_you_did && (
+                        <div className="mb-3">
+                          <div className="font-display text-xs text-red-400 mb-1">
+                            ❌ What you did:
+                          </div>
+                          <div className="text-xs text-[#FFB000]/80 leading-relaxed">
+                            {(currentMoment as any).what_you_did}
+                          </div>
+                        </div>
+                      )}
+
+                      {/* What to do instead */}
+                      {(currentMoment as any).what_to_do_instead && (
+                        <div>
+                          <div className="font-display text-xs text-green-400 mb-1">
+                            ✅ What to do instead:
+                          </div>
+                          <div className="text-xs text-[#FFB000]/80 leading-relaxed">
+                            {(currentMoment as any).what_to_do_instead}
+                          </div>
+                        </div>
+                      )}
+                    </button>
+
+                    {/* Navigation Buttons */}
+                    <div className="flex gap-2 mt-3">
+                      <button
+                        onClick={() => setCurrentMomentIndex(Math.max(0, currentMomentIndex - 1))}
+                        disabled={currentMomentIndex === 0}
+                        className={`flex-1 px-3 py-2 border-2 font-display text-xs transition-all ${
+                          currentMomentIndex === 0
+                            ? 'border-[#FFB000]/20 text-[#FFB000]/30 cursor-not-allowed'
+                            : 'border-[#FFB000]/50 text-[#FFB000] hover:bg-[#FFB000]/10'
+                        }`}
+                      >
+                        ← PREV
+                      </button>
+                      <button
+                        onClick={() => setCurrentMomentIndex(Math.min(totalMoments - 1, currentMomentIndex + 1))}
+                        disabled={currentMomentIndex === totalMoments - 1}
+                        className={`flex-1 px-3 py-2 border-2 font-display text-xs transition-all ${
+                          currentMomentIndex === totalMoments - 1
+                            ? 'border-[#FFB000]/20 text-[#FFB000]/30 cursor-not-allowed'
+                            : 'border-[#FFB000]/50 text-[#FFB000] hover:bg-[#FFB000]/10'
+                        }`}
+                      >
+                        NEXT →
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              <h2 className="font-display text-sm mb-3 border-b border-[#FFB000]/30 pb-2 text-[#FFB000] flex-shrink-0">MATCH TIMELINE</h2>
+
+              {/* Fighter ID Indicators */}
+              {isDualPerspective() && (() => {
+                const [fighter1Id, fighter2Id] = getFighterIds();
+                const matchSummary = getMatchSummary(video);
+                const finalScores = matchSummary?.final_scores || {};
+                const fighter1Score = finalScores[fighter1Id] || 0;
+                const fighter2Score = finalScores[fighter2Id] || 0;
+                const fighter1Mistakes = getMistakeCounts(fighter1Id);
+                const fighter2Mistakes = getMistakeCounts(fighter2Id);
+
+                return (
+                  <div className="mb-4 pb-3 border-b border-[#FFB000]/30 flex-shrink-0">
+                    <div className="grid grid-cols-2 gap-2">
+                      {/* Fighter 1 */}
+                      <button
+                        onClick={() => {
+                          const newSelection = selectedFighter === fighter1Id ? null : fighter1Id;
+                          if (newSelection) {
+                            handleFighterSelect(newSelection);
+                          } else {
+                            setSelectedFighter(null);
+                          }
+                        }}
+                        className={`p-2 border-2 transition-all ${
+                          selectedFighter === fighter1Id
+                            ? 'bg-cyan-500/20 border-cyan-400 shadow-[0_0_15px_rgba(34,211,238,0.3)]'
+                            : 'bg-[#FFB000]/10 border-[#FFB000]/30 hover:border-[#FFB000]'
+                        }`}
+                      >
+                        <div className="font-display text-[10px] text-[#FFB000]/70 mb-1 leading-tight">
+                          {formatFighterLabel(fighter1Id)}
+                        </div>
+                        <div className={`font-display text-lg font-bold ${
+                          selectedFighter === fighter1Id ? 'text-cyan-400' : 'text-[#FFB000]'
+                        }`}>
+                          {fighter1Score} pts
+                        </div>
+                        <div className="flex gap-1 mt-1 text-[9px] font-display justify-center">
+                          {fighter1Mistakes.blunders > 0 && <span className="text-red-400">💀 {fighter1Mistakes.blunders}</span>}
+                          {fighter1Mistakes.mistakes > 0 && <span className="text-orange-400">🔥 {fighter1Mistakes.mistakes}</span>}
+                          {fighter1Mistakes.inaccuracies > 0 && <span className="text-yellow-400">⚠️ {fighter1Mistakes.inaccuracies}</span>}
+                        </div>
+                      </button>
+
+                      {/* Fighter 2 */}
+                      <button
+                        onClick={() => {
+                          const newSelection = selectedFighter === fighter2Id ? null : fighter2Id;
+                          if (newSelection) {
+                            handleFighterSelect(newSelection);
+                          } else {
+                            setSelectedFighter(null);
+                          }
+                        }}
+                        className={`p-2 border-2 transition-all ${
+                          selectedFighter === fighter2Id
+                            ? 'bg-cyan-500/20 border-cyan-400 shadow-[0_0_15px_rgba(34,211,238,0.3)]'
+                            : 'bg-[#FFB000]/10 border-[#FFB000]/30 hover:border-[#FFB000]'
+                        }`}
+                      >
+                        <div className="font-display text-[10px] text-[#FFB000]/70 mb-1 leading-tight">
+                          {formatFighterLabel(fighter2Id)}
+                        </div>
+                        <div className={`font-display text-lg font-bold ${
+                          selectedFighter === fighter2Id ? 'text-cyan-400' : 'text-[#FFB000]'
+                        }`}>
+                          {fighter2Score} pts
+                        </div>
+                        <div className="flex gap-1 mt-1 text-[9px] font-display justify-center">
+                          {fighter2Mistakes.blunders > 0 && <span className="text-red-400">💀 {fighter2Mistakes.blunders}</span>}
+                          {fighter2Mistakes.mistakes > 0 && <span className="text-orange-400">🔥 {fighter2Mistakes.mistakes}</span>}
+                          {fighter2Mistakes.inaccuracies > 0 && <span className="text-yellow-400">⚠️ {fighter2Mistakes.inaccuracies}</span>}
+                        </div>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {/* Timeline Events */}
+              <div className="space-y-2 flex-1 overflow-y-auto min-h-0">
+                {getEvents(video).map((event, index) => {
+                  const isActive = Math.abs(currentTime - event.timestamp) < 2;
+                  const [fighter1Id, fighter2Id] = getFighterIds();
+                  
+                  // For dual perspective, show indicators for both fighters
+                  const fighter1Perspective = event.perspectives?.[fighter1Id];
+                  const fighter2Perspective = event.perspectives?.[fighter2Id];
+                  
+                  // Highlight event based on selected fighter
+                  const highlightForFighter1 = selectedFighter === fighter1Id && fighter1Perspective?.quality && 
+                    ['blunder', 'mistake', 'inaccuracy'].includes(fighter1Perspective.quality);
+                  const highlightForFighter2 = selectedFighter === fighter2Id && fighter2Perspective?.quality && 
+                    ['blunder', 'mistake', 'inaccuracy'].includes(fighter2Perspective.quality);
+                  
+                  const shouldHighlight = highlightForFighter1 || highlightForFighter2;
+                  
+                  return (
+                    <button
+                      key={index}
+                      onClick={() => handleEventClick(event.timestamp, index)}
+                      className={`w-full text-left p-2 border-2 transition-all ${
+                        isActive
+                          ? 'bg-[#FFB000]/30 border-[#FFB000] shadow-[0_0_15px_rgba(255,176,0,0.5)]'
+                          : shouldHighlight
+                          ? 'bg-cyan-500/10 border-cyan-500/30 hover:border-cyan-500'
+                          : 'bg-black border-[#FFB000]/30 hover:border-[#FFB000]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 py-2 px-2">
+                        {/* Left Fighter Emoji */}
+                        <span className={`text-base min-w-[24px] text-center ${selectedFighter === fighter1Id ? 'opacity-100' : 'opacity-50'}`}>
+                          {fighter1Perspective && getQualityEmoji(fighter1Perspective.quality, event.submission)}
+                                </span>
+                        
+                        {/* Event Info (Centered) */}
+                        <div className="flex-1 text-center">
+                          <div className="font-display text-[10px] text-[#FFB000]/70">
+                            {formatTime(event.timestamp)}
+                            {event.submission && ' ☠️'}
+                                </div>
+                          <div className="font-display text-xs text-[#FFB000] mt-0.5">
+                            {event.title.toUpperCase()}
+                          </div>
+                        </div>
+                        
+                        {/* Right Fighter Emoji */}
+                        <span className={`text-base min-w-[24px] text-center ${selectedFighter === fighter2Id ? 'opacity-100' : 'opacity-50'}`}>
+                          {fighter2Perspective && getQualityEmoji(fighter2Perspective.quality, event.submission)}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      {/* Fighter Selection & Analysis Section - Always Visible */}
+      {video.status === 'completed' && getEvents(video).length > 0 && (
+        <div className="w-full px-4 sm:px-8 pb-4 sm:pb-8">
+          <div className="border-4 border-[#FFB000] bg-black">
+            <div className="border-b-2 border-[#FFB000]/30 bg-black p-6">
+              {/* Full Scoreboard */}
+              {(() => {
+                const [fighter1Id, fighter2Id] = getFighterIds();
+                const { fighter1Label, fighter2Label } = getFighterLabels();
+                const fighterStats = getFighterStats(video);
+                const matchSummary = getMatchSummary(video);
+                
+                if (!matchSummary || !fighterStats) return null;
+                
+                const finalScores = matchSummary.final_scores || {};
+                const fighter1Score = finalScores[fighter1Id] || 0;
+                const fighter2Score = finalScores[fighter2Id] || 0;
+                const winner = fighter1Score > fighter2Score ? fighter1Id : (fighter2Score > fighter1Score ? fighter2Id : null);
+                const pointDiff = matchSummary.point_differential || 0;
+                
+                const fighter1Stats = fighterStats[fighter1Id];
+                const fighter2Stats = fighterStats[fighter2Id];
+                
+                return (
+                  <>
+                    <div className="mb-8 p-6 border-2 border-[#FFB000] bg-black">
+                      {/* Header with button */}
+                      <div className="flex items-center justify-between mb-4">
+                        <div className="flex-1 text-center">
+                          <div className="font-display text-sm text-[#FFB000] mb-2">
+                            🏁 FINAL SCOREBOARD
+                          </div>
+                        </div>
+                        <button
+                          onClick={() => setShowScoringSystem(!showScoringSystem)}
+                          className="px-4 py-2 border-2 border-[#FFB000] bg-black hover:bg-[#FFB000] hover:text-black transition-all font-display text-xs text-[#FFB000] whitespace-nowrap"
+                        >
+                          🏆 {showScoringSystem ? 'HIDE' : 'SHOW'}
+                        </button>
+                      </div>
+
+                      {/* Scoring System - Collapsible */}
+                      {showScoringSystem && (
+                        <div className="mb-4 p-4 border border-[#FFB000]/30 bg-[#FFB000]/5">
+                          <div className="grid grid-cols-2 md:grid-cols-3 gap-3 text-xs font-display text-[#FFB000]/90">
+                            <div>• Submission: <span className="text-[#FFB000]">+10 pts</span></div>
+                            <div>• Dominant Position: <span className="text-[#FFB000]">+3 pts</span></div>
+                            <div>• Guard Pass: <span className="text-[#FFB000]">+3 pts</span></div>
+                            <div>• Sweep: <span className="text-[#FFB000]">+2 pts</span></div>
+                            <div>• Escape: <span className="text-[#FFB000]">+2 pts</span></div>
+                            <div>• Takedown: <span className="text-[#FFB000]">+2 pts</span></div>
+                          </div>
+                        </div>
+                      )}
+
+                      <div className="text-center mb-4">
+                      <div className="font-display text-4xl text-[#FFB000] mb-2">
+                        {fighter1Score} - {fighter2Score}
+                      </div>
+                      {winner && (
+                                <div className="font-display text-sm text-[#FFB000]/70">
+                          {formatFighterLabel(winner).toUpperCase()} WINS BY {pointDiff} PTS
+                                </div>
+                      )}
+                      {!winner && (
+                        <div className="font-display text-sm text-[#FFB000]/70">
+                          DRAW
+                              </div>
+                      )}
+                            </div>
+                            
+
+                    {/* Key Moment */}
+                    {matchSummary.key_moment && (
+                      <div className="mt-4 pt-4 border-t border-[#FFB000]/30 text-center">
+                        <div className="font-display text-xs text-[#FFB000]/70 mb-2">
+                          🎯 KEY MOMENT
+                        </div>
+                        <div className="font-display text-sm text-[#FFB000]">
+                          {formatTime(matchSummary.key_moment.timestamp)} - {matchSummary.key_moment.title}
+                        </div>
+                        <div className="font-display text-xs text-[#FFB000]/60 mt-1">
+                          {formatFighterLabel(matchSummary.key_moment.fighter)} +{matchSummary.key_moment.points} pts
+                        </div>
+                                </div>
+                              )}
+                  </div>
+                  </>
+                );
+              })()}
+
+              {/* Comprehensive Fighter Comparison - Names shown ONCE */}
+              <div className="mb-8">
+                <h2 className="font-display text-sm mb-4 text-[#FFB000]">SELECT YOUR FIGHTER:</h2>
+                  {(() => {
+                    const [fighter1Id, fighter2Id] = getFighterIds();
+                    const matchSummary = getMatchSummary(video);
+                    const finalScores = matchSummary?.final_scores || {};
+                    const fighter1Score = finalScores[fighter1Id] || 0;
+                    const fighter2Score = finalScores[fighter2Id] || 0;
+                    const fighter1Counts = getMistakeCounts(fighter1Id);
+                    const fighter2Counts = getMistakeCounts(fighter2Id);
+                  const fighterStats = getFighterStats(video);
+                  const fighter1Stats = fighterStats?.[fighter1Id];
+                  const fighter2Stats = fighterStats?.[fighter2Id];
+                    
+                    return (
+                    <div className="grid grid-cols-2 gap-3">
+                      {/* Fighter 1 - Full Stats */}
+                        <button
+                          onClick={() => handleFighterSelect(fighter1Id)}
+                          className={`p-2 sm:p-4 border-2 transition-all font-display text-left ${
+                            selectedFighter === fighter1Id
+                              ? 'border-blue-500 bg-blue-900/20'
+                              : 'border-[#FFB000]/30 hover:border-blue-500/50'
+                          }`}
+                        >
+                        {/* Name - ONCE */}
+                        <div className="text-sm sm:text-lg text-blue-400 mb-2 truncate">
+                            {formatFighterLabel(fighter1Id)}
+                                </div>
+                        
+                        {/* Score */}
+                        <div className="text-2xl sm:text-3xl text-[#FFB000] mb-2 sm:mb-3">
+                            {fighter1Score} pts
+                          </div>
+                        
+                        {/* Performance Stats */}
+                        <div className="text-[10px] sm:text-xs text-[#FFB000]/70 font-display space-y-1 mb-2 sm:mb-3">
+                          {fighter1Stats && (
+                            <>
+                              {fighter1Stats.submissions > 0 && <div>🔥 {fighter1Stats.submissions} submission{fighter1Stats.submissions > 1 ? 's' : ''}</div>}
+                              {fighter1Stats.positions > 0 && <div>📍 {fighter1Stats.positions} position{fighter1Stats.positions > 1 ? 's' : ''}</div>}
+                              {fighter1Stats.sweeps > 0 && <div>🔄 {fighter1Stats.sweeps} sweep{fighter1Stats.sweeps > 1 ? 's' : ''}</div>}
+                              {fighter1Stats.escapes > 0 && <div>🏃 {fighter1Stats.escapes} escape{fighter1Stats.escapes > 1 ? 's' : ''}</div>}
+                              {fighter1Stats.flair_moments > 0 && <div>⚡ {fighter1Stats.flair_moments} flair</div>}
+                            </>
+                          )}
+                        </div>
+                        
+                        {/* Errors */}
+                        <div className="text-[10px] sm:text-xs font-display pt-2 border-t border-[#FFB000]/20">
+                          {fighter1Counts.blunders > 0 && <div className="text-red-400">🔴 {fighter1Counts.blunders} blunder{fighter1Counts.blunders > 1 ? 's' : ''}</div>}
+                          {fighter1Counts.mistakes > 0 && <div className="text-orange-400">🟠 {fighter1Counts.mistakes} mistake{fighter1Counts.mistakes > 1 ? 's' : ''}</div>}
+                          {fighter1Counts.inaccuracies > 0 && <div className="text-yellow-400">🟡 {fighter1Counts.inaccuracies} inaccurac{fighter1Counts.inaccuracies > 1 ? 'ies' : 'y'}</div>}
+                          {fighter1Counts.blunders === 0 && fighter1Counts.mistakes === 0 && fighter1Counts.inaccuracies === 0 && (
+                            <div className="text-green-400">✅ Clean performance</div>
+                          )}
+                          </div>
+                        </button>
+                        
+                      {/* Fighter 2 - Full Stats */}
+                        <button
+                          onClick={() => handleFighterSelect(fighter2Id)}
+                        className={`p-2 sm:p-4 border-2 transition-all font-display text-left ${
+                            selectedFighter === fighter2Id
+                              ? 'border-orange-500 bg-orange-900/20'
+                              : 'border-[#FFB000]/30 hover:border-orange-500/50'
+                          }`}
+                        >
+                        {/* Name - ONCE */}
+                        <div className="text-sm sm:text-lg text-orange-400 mb-2 truncate">
+                            {formatFighterLabel(fighter2Id)}
+                          </div>
+                        
+                        {/* Score */}
+                        <div className="text-2xl sm:text-3xl text-[#FFB000] mb-2 sm:mb-3">
+                            {fighter2Score} pts
+                          </div>
+                        
+                        {/* Performance Stats */}
+                        <div className="text-[10px] sm:text-xs text-[#FFB000]/70 font-display space-y-1 mb-2 sm:mb-3">
+                          {fighter2Stats && (
+                            <>
+                              {fighter2Stats.submissions > 0 && <div>🔥 {fighter2Stats.submissions} submission{fighter2Stats.submissions > 1 ? 's' : ''}</div>}
+                              {fighter2Stats.positions > 0 && <div>📍 {fighter2Stats.positions} position{fighter2Stats.positions > 1 ? 's' : ''}</div>}
+                              {fighter2Stats.sweeps > 0 && <div>🔄 {fighter2Stats.sweeps} sweep{fighter2Stats.sweeps > 1 ? 's' : ''}</div>}
+                              {fighter2Stats.escapes > 0 && <div>🏃 {fighter2Stats.escapes} escape{fighter2Stats.escapes > 1 ? 's' : ''}</div>}
+                              {fighter2Stats.flair_moments > 0 && <div>⚡ {fighter2Stats.flair_moments} flair</div>}
+                            </>
+                          )}
+                        </div>
+                        
+                        {/* Errors */}
+                        <div className="text-[10px] sm:text-xs font-display pt-2 border-t border-[#FFB000]/20">
+                          {fighter2Counts.blunders > 0 && <div className="text-red-400">🔴 {fighter2Counts.blunders} blunder{fighter2Counts.blunders > 1 ? 's' : ''}</div>}
+                          {fighter2Counts.mistakes > 0 && <div className="text-orange-400">🟠 {fighter2Counts.mistakes} mistake{fighter2Counts.mistakes > 1 ? 's' : ''}</div>}
+                          {fighter2Counts.inaccuracies > 0 && <div className="text-yellow-400">🟡 {fighter2Counts.inaccuracies} inaccurac{fighter2Counts.inaccuracies > 1 ? 'ies' : 'y'}</div>}
+                          {fighter2Counts.blunders === 0 && fighter2Counts.mistakes === 0 && fighter2Counts.inaccuracies === 0 && (
+                            <div className="text-green-400">✅ Clean performance</div>
+                          )}
+                          </div>
+                        </button>
+                    </div>
+                    );
+                  })()}
+              </div>
+
+              {/* Selected Fighter's Mistakes & Drill Recommendations */}
+              {selectedFighter && (() => {
+                const events = getEvents(video);
+                const mistakesForFighter = events
+                  .map((event, idx) => ({
+                    event,
+                    idx,
+                    perspective: event.perspectives?.[selectedFighter]
+                  }))
+                  .filter(({ perspective }) =>
+                    perspective && ['blunder', 'mistake', 'inaccuracy'].includes(perspective.quality)
+                  );
+                
+                const fighterStats = getFighterStats(video);
+                const stats = fighterStats?.[selectedFighter];
+                const [fighter1Id, fighter2Id] = getFighterIds();
+                const opponentId = selectedFighter === fighter1Id ? fighter2Id : fighter1Id;
+                const opponentStats = fighterStats?.[opponentId];
+                const counts = getMistakeCounts(selectedFighter);
+
+                return (
+                  <div>
+                    {/* Mistakes List */}
+                    <div className="space-y-3 mb-6">
+                      {mistakesForFighter.map(({ event, idx, perspective }) => (
+                        <button
+                          key={idx}
+                          onClick={() => jumpToTime(event.timestamp)}
+                          className="w-full text-left border-2 border-[#FFB000]/30 bg-black/50 p-4 hover:border-[#FFB000] hover:bg-[#FFB000]/5 transition-all"
+                        >
+                          <div className="flex items-start gap-3">
+                            <div className="text-xl flex-shrink-0">
+                              {getQualityEmoji(perspective!.quality, event.submission)}
+                            </div>
+                            <div className="flex-1">
+                              <div className="font-display text-sm text-[#FFB000] mb-2">
+                                {perspective!.quality.toUpperCase()} @ {formatTime(event.timestamp)} - {event.title.toUpperCase()}
+                              </div>
+                              <div className="text-xs text-[#FFB000]/80 space-y-1">
+                                <div>• {perspective!.analysis}</div>
+                                {perspective!.consequence && (
+                                  <div>• {perspective!.consequence}</div>
+                                )}
+                              </div>
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </div>
+
+                    {/* How To Fix section */}
+                    <div className="border-2 border-blue-500/50 bg-blue-900/10 p-6 mb-6">
+                      <div className="font-display text-sm text-blue-400 mb-4">🎯 HOW TO FIX THESE:</div>
+                      <div className="space-y-2">
+                        {mistakesForFighter.map(({ event, idx, perspective }) => 
+                          perspective!.betterMove && (
+                            <div key={idx} className="text-xs text-[#FFB000]/90 flex gap-2">
+                              <span className="text-green-400 flex-shrink-0">✅</span>
+                              <span>{perspective!.betterMove}</span>
+                            </div>
+                          )
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Training Drills - Collect all unique drills */}
+                    {(() => {
+                      const allDrills: any[] = [];
+                      const seenDrillIds = new Set();
+                      
+                      mistakesForFighter.forEach(({ perspective }) => {
+                        if (perspective!.drills) {
+                          perspective!.drills.forEach(drill => {
+                            if (!seenDrillIds.has(drill.id)) {
+                              seenDrillIds.add(drill.id);
+                              allDrills.push(drill);
+                            }
+                          });
+                        }
+                      });
+
+                      if (allDrills.length === 0) return null;
+
+                      return (
+                        <div className="border-2 border-[#FFB000] bg-black p-6">
+                          <div className="font-display text-sm text-[#FFB000] mb-4">📚 TRAINING DRILLS:</div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            {allDrills.slice(0, 4).map(drill => (
+                              <div key={drill.id} className="border border-[#FFB000]/30 bg-black/50 overflow-hidden">
+                                {/* Video */}
+                              <div>
+                                        {expandedDrill === drill.id ? (
+                                    <div className="relative" style={{ paddingBottom: '56.25%' }}>
+                                          <iframe
+                                              src={`https://www.youtube.com/embed/${drill.youtube_id}?autoplay=1`}
+                                            title={drill.title}
+                                        className="absolute top-0 left-0 w-full h-full"
+                                            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+                                            allowFullScreen
+                                          />
+                                            <button
+                                              onClick={(e) => {
+                                                e.stopPropagation();
+                                                setExpandedDrill(null);
+                                              }}
+                                        className="absolute top-2 right-2 z-10 px-2 py-1 bg-black/80 text-white text-xs hover:bg-black"
+                                            >
+                                        ✕
+                                            </button>
+                                          </div>
+                                        ) : (
+                                          <div
+                                      className="relative cursor-pointer group"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setExpandedDrill(drill.id);
+                                            }}
+                                          >
+                                            <img
+                                              src={`https://img.youtube.com/vi/${drill.youtube_id}/mqdefault.jpg`}
+                                              alt={drill.title}
+                                        className="w-full"
+                                      />
+                                      <div className="absolute inset-0 flex items-center justify-center bg-black/40 group-hover:bg-black/60 transition-colors">
+                                        <div className="text-4xl text-white">▶</div>
+                                            </div>
+                                        </div>
+                                        )}
+                                        </div>
+                                {/* Info */}
+                                <div className="p-3">
+                                  <p className="font-display text-xs text-[#FFB000] mb-1">
+                                          {drill.title}
+                                        </p>
+                                        {drill.description && (
+                                    <p className="text-[10px] text-[#FFB000]/70 leading-relaxed">
+                                            {drill.description}
+                                          </p>
+                                        )}
+                                    </div>
+                                  </div>
+                                ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+                                </div>
+                              )}
+
+      {/* Event Detail Panel (Shows below video on all screens) */}
+      {selectedEvent !== null && getEvents(video)[selectedEvent] && (
+        <div className="w-full px-4 sm:px-8 pb-4 sm:pb-8">
+          {(() => {
+            const event = getEvents(video)[selectedEvent];
+            const [fighter1Id, fighter2Id] = getFighterIds();
+            const matchSummary = getMatchSummary(video);
+            const finalScores = matchSummary?.final_scores || {};
+            const fighter1Score = finalScores[fighter1Id] || 0;
+            const fighter2Score = finalScores[fighter2Id] || 0;
+            
+            // Show fighter selection UI if no fighter selected
+            if (!selectedFighter) {
+              return (
+                <div className="border-4 border-[#FFB000] bg-black p-6">
+                  <button
+                    onClick={() => setSelectedEvent(null)}
+                    className="float-right text-[#FFB000] hover:text-[#FFB000]/70 font-display text-lg"
+                  >
+                    ✕
+                          </button>
+                  <h3 className="font-display text-xl text-[#FFB000] mb-4 pr-8">SELECT YOUR FIGHTER:</h3>
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                    <button
+                      onClick={() => handleFighterSelect(fighter1Id)}
+                      className="p-6 border-2 border-[#FFB000] bg-black hover:bg-[#FFB000]/10 transition-all"
+                    >
+                      <div className="font-display text-2xl text-[#FFB000] mb-2">
+                        {formatFighterLabel(fighter1Id)}
+                        </div>
+                      <div className="font-display text-4xl text-[#FFB000]">
+                        {fighter1Score} pts
+                      </div>
+                      <div className="flex gap-2 mt-2 text-sm font-display justify-center">
+                        {(() => {
+                          const counts = getMistakeCounts(fighter1Id);
+                          return (
+                            <>
+                              {counts.blunders > 0 && <span className="text-red-400">💀 {counts.blunders}</span>}
+                              {counts.mistakes > 0 && <span className="text-orange-400">🔥 {counts.mistakes}</span>}
+                              {counts.inaccuracies > 0 && <span className="text-yellow-400">⚠️ {counts.inaccuracies}</span>}
+                            </>
+                      );
+                  })()}
+                  </div>
+                    </button>
+
+                    <button
+                      onClick={() => handleFighterSelect(fighter2Id)}
+                      className="p-6 border-2 border-[#FFB000] bg-black hover:bg-[#FFB000]/10 transition-all"
+                    >
+                      <div className="font-display text-2xl text-[#FFB000] mb-2">
+                        {formatFighterLabel(fighter2Id)}
+                      </div>
+                      <div className="font-display text-4xl text-[#FFB000]">
+                        {fighter2Score} pts
+                      </div>
+                      <div className="flex gap-2 mt-2 text-sm font-display justify-center">
+                        {(() => {
+                          const counts = getMistakeCounts(fighter2Id);
+                          return (
+                            <>
+                              {counts.blunders > 0 && <span className="text-red-400">💀 {counts.blunders}</span>}
+                              {counts.mistakes > 0 && <span className="text-orange-400">🔥 {counts.mistakes}</span>}
+                              {counts.inaccuracies > 0 && <span className="text-yellow-400">⚠️ {counts.inaccuracies}</span>}
+                            </>
+                          );
+                        })()}
+                      </div>
+                    </button>
+                  </div>
+                </div>
+              );
+            }
+
+            // Show perspective for selected fighter
+            const perspective = event.perspectives?.[selectedFighter];
+            if (!perspective) {
+              return (
+                <div className="text-center py-16 border-2 border-[#FFB000]/50 bg-black">
+                  <div className="text-4xl mb-4">👆</div>
+                  <div className="font-display text-xl text-[#FFB000] mb-2">
+                    SELECT A FIGHTER ABOVE
+                  </div>
+                  <div className="font-display text-sm text-[#FFB000]/70">
+                    Click on a fighter to view their detailed analysis
+                  </div>
+                </div>
+              );
+            }
+
+            // Rest of the perspective display code...
+            const [fighter1Id_detail, fighter2Id_detail] = getFighterIds();
+            const opponentLabel = selectedFighter === fighter1Id_detail 
+              ? formatFighterLabel(fighter2Id_detail)
+              : formatFighterLabel(fighter1Id_detail);
+
+            return (
+              <div className="border-4 border-[#FFB000] bg-black p-4 sm:p-6">
+                <button
+                  onClick={() => setSelectedEvent(null)}
+                  className="float-right text-[#FFB000] hover:text-[#FFB000]/70 font-display text-lg"
+                >
+                  ✕
+                </button>
+                
+                <h3 className="font-display text-base sm:text-xl text-[#FFB000] mb-2 pr-8">{event.title.toUpperCase()}</h3>
+                <div className="font-display text-xs sm:text-sm text-[#FFB000]/70 mb-4">
+                  {formatTime(event.timestamp)} • {formatFighterLabel(selectedFighter)} vs {opponentLabel}
+                </div>
+
+                <div className="space-y-4 sm:space-y-6">
+                  {/* Quality Rating */}
+                  <div className="bg-black border-2 border-[#FFB000]/30 p-3 sm:p-4">
+                    <div className="flex items-center justify-between">
+                      <span className="font-display text-xs sm:text-sm text-[#FFB000]">MOVE QUALITY:</span>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xl sm:text-2xl">{getQualityEmoji(perspective.quality, event.submission)}</span>
+                        <span className="font-display text-sm sm:text-lg text-[#FFB000]">
+                          {perspective.quality.toUpperCase()}
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Analysis */}
+                  <div>
+                    <h4 className="font-display text-xs sm:text-sm text-[#FFB000] mb-2">ANALYSIS:</h4>
+                    <p className="text-xs sm:text-base text-[#FFB000]/90 leading-relaxed">{perspective.analysis}</p>
+                  </div>
+
+                  {/* Mistake details */}
+                  {(perspective.quality === 'blunder' || perspective.quality === 'mistake' || perspective.quality === 'inaccuracy') && (
+                    <div className="space-y-3 sm:space-y-4">
+                      {perspective.betterMove && (
+                        <div className="bg-blue-500/10 border-2 border-blue-500/30 p-3 sm:p-4">
+                          <h4 className="font-display text-xs sm:text-sm text-blue-400 mb-2">💡 BETTER MOVE:</h4>
+                          <p className="text-xs sm:text-base text-[#FFB000]/90">{perspective.betterMove}</p>
+                </div>
+              )}
+                      
+                      {perspective.whyBad && (
+                        <div className="bg-red-500/10 border-2 border-red-500/30 p-3 sm:p-4">
+                          <h4 className="font-display text-xs sm:text-sm text-red-400 mb-2">⚠️ WHY THIS WAS BAD:</h4>
+                          <p className="text-xs sm:text-base text-[#FFB000]/90">{perspective.whyBad}</p>
+            </div>
+          )}
+                      
+                      {perspective.consequence && (
+                        <div className="bg-orange-500/10 border-2 border-orange-500/30 p-3 sm:p-4">
+                          <h4 className="font-display text-xs sm:text-sm text-orange-400 mb-2">📉 CONSEQUENCE:</h4>
+                          <p className="text-xs sm:text-base text-[#FFB000]/90">{perspective.consequence}</p>
+      </div>
+                      )}
+      </div>
+                  )}
+
+                  {/* Drill Recommendations */}
+                  {perspective.drills && perspective.drills.length > 0 && (
+                    <div>
+                      <h4 className="font-display text-xs sm:text-sm text-[#FFB000] mb-3">
+                        🎯 RECOMMENDED DRILLS:
+                      </h4>
+                      <div className="space-y-2 sm:space-y-3">
+                        {perspective.drills.map((drill) => (
+                          <div 
+                            key={drill.id} 
+                            className="bg-[#FFB000]/10 border-2 border-[#FFB000]/30 hover:border-[#FFB000] p-3 sm:p-4 transition-all"
+                          >
+                            <div className="flex items-start justify-between gap-2 sm:gap-3">
+                              <div className="flex-1 min-w-0">
+                                <button
+                                  onClick={() => setExpandedDrill(expandedDrill === drill.id ? null : drill.id)}
+                                  className="font-display text-xs sm:text-base text-[#FFB000] mb-1 sm:mb-2 hover:text-[#FFB000]/80 text-left w-full"
+                                >
+                                  {drill.title}
+                                </button>
+                                {expandedDrill === drill.id && drill.description && (
+                                  <p className="text-[10px] sm:text-sm text-[#FFB000]/70 mb-2 sm:mb-3">
+                                    {drill.description}
+                                  </p>
+                                )}
+                              </div>
+                              <a
+                                href={drill.youtube_url}
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                className="shrink-0 px-2 sm:px-3 py-1 sm:py-2 bg-red-600 hover:bg-red-700 text-white text-[10px] sm:text-xs font-display transition-all"
+                              >
+                                ▶ WATCH
+                              </a>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            );
+          })()}
+        </div>
+      )}
+
+      {/* Signup CTA for shared videos */}
+      {isShared && (
+        <div className="w-full px-4 sm:px-8 pb-8">
+          <div className="border-4 border-[#FFB000] bg-black p-8 text-center">
+            <div className="max-w-2xl mx-auto space-y-6">
+              <div className="text-4xl mb-4">🥋</div>
+              <h2 className="font-display text-2xl sm:text-3xl text-[#FFB000]">
+                WANT THIS FOR YOUR ROLLS?
+              </h2>
+              <p className="font-display text-sm sm:text-base text-[#FFB000]/80">
+                Get AI-powered analysis of your BJJ training rolls. Upload your videos and receive:
+              </p>
+              <div className="grid sm:grid-cols-3 gap-4 text-sm font-display text-[#FFB000]/90 text-left">
+                <div className="border border-[#FFB000]/30 p-4">
+                  <div className="text-xl mb-2">🏆</div>
+                  <div className="font-bold mb-1">Match Scoring</div>
+                  <div className="text-xs text-[#FFB000]/70">Real-time point system tracking submissions, positions, sweeps</div>
+                </div>
+                <div className="border border-[#FFB000]/30 p-4">
+                  <div className="text-xl mb-2">📊</div>
+                  <div className="font-bold mb-1">Mistake Analysis</div>
+                  <div className="text-xs text-[#FFB000]/70">Detailed breakdowns of errors with specific fixes</div>
+                </div>
+                <div className="border border-[#FFB000]/30 p-4">
+                  <div className="text-xl mb-2">🎬</div>
+                  <div className="font-bold mb-1">Training Drills</div>
+                  <div className="text-xs text-[#FFB000]/70">Personalized YouTube tutorials for every mistake</div>
+                </div>
+              </div>
+              <div className="flex flex-col sm:flex-row gap-4 justify-center pt-4">
+                <a
+                  href="/auth/login"
+                  className="px-8 py-4 bg-[#FFB000] text-black hover:bg-[#FFB000]/90 font-display text-lg transition-all border-2 border-[#FFB000]"
+                >
+                  GET STARTED FREE →
+                </a>
+                <a
+                  href="/auth/login"
+                  className="px-8 py-4 bg-black text-[#FFB000] hover:bg-[#FFB000] hover:text-black font-display text-lg transition-all border-2 border-[#FFB000]"
+                >
+                  ALREADY HAVE ACCOUNT?
+                </a>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
